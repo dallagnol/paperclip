@@ -57,6 +57,23 @@ async function onlyEntry(directory: string, name: string): Promise<boolean> {
   return found;
 }
 
+// An empty directory can be a leftover Codex sandbox mount point, not Git metadata.
+// Never accept a symlink, nonempty directory, or directory that changes during inspection.
+async function emptyDirectory(target: string, expected?: Awaited<ReturnType<typeof entry>>): Promise<boolean> {
+  const before = expected ?? await entry(target);
+  if (!before?.isDirectory() || before.isSymbolicLink()) return false;
+  const handle = await fs.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const same = (stat: NonNullable<Awaited<ReturnType<typeof entry>>>) => stat.isDirectory() && !stat.isSymbolicLink()
+      && stat.dev === before.dev && stat.ino === before.ino && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs;
+    if (!same(await handle.stat({ bigint: true }))) throw invalid();
+    for await (const _ of await fs.opendir(target)) return false;
+    const after = await handle.stat({ bigint: true }), current = await entry(target);
+    if (!current || !same(after) || !same(current)) throw invalid();
+    return true;
+  } finally { await handle.close(); }
+}
+
 export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancestors?: boolean } = {}): Promise<WorkspaceGitSourceRoots | null> {
   let root = path.resolve(cwd), marker = "", markerEntry: Awaited<ReturnType<typeof entry>>;
   for (let depth = 0; ; depth++) {
@@ -66,6 +83,7 @@ export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancest
     if (!source.isDirectory() || source.isSymbolicLink()) throw invalid();
     root = await fs.realpath(root);
     marker = path.join(root, ".git"); markerEntry = await entry(marker);
+    if (markerEntry?.isDirectory() && !markerEntry.isSymbolicLink() && await emptyDirectory(marker, markerEntry)) markerEntry = null;
     if (markerEntry) break;
     if (await entry(path.join(root, "objects")) && await entry(path.join(root, "HEAD"))) throw invalid();
     if (!options.ancestors || path.dirname(root) === root) return null;
@@ -123,7 +141,9 @@ export async function readNestedWorkspaceGitSourceRoots(cwd: string): Promise<Wo
     const children = (await fs.readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
     entries += children.length;
     if (entries > 100_000) throw invalid();
-    if (children.some(child => child.name === ".git")) {
+    const git = children.find(child => child.name === ".git");
+    const hasGit = git && !(git.isDirectory() && !git.isSymbolicLink() && await emptyDirectory(path.join(directory, ".git")));
+    if (hasGit) {
       const source = await readWorkspaceGitSourceRoots(directory);
       if (!source || roots.length >= 64) throw invalid();
       roots.push(source); inRepository = true;
