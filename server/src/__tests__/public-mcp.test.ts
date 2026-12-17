@@ -1647,3 +1647,32 @@ describe("MCP event outbound boundaries", () => {
     expect(signingKey("whsec_" + Buffer.alloc(32).toString("base64"))).toHaveLength(32);
   });
 });
+
+
+describe("Doug operational MCP controls", () => {
+  const companyId = randomUUID();
+  const runId = randomUUID();
+  const requestId = randomUUID();
+  const principal = {} as Parameters<(typeof publicMcpCapabilities)[number]["run"]>[0];
+  const tool = (name: string) => publicMcpCapabilities.find(c => c.name === name)!;
+  it("requires configuration consent for stop and workspace mutations", () => {
+    for (const name of ["paperclip_cancel_run", "paperclip_pause_agent", "paperclip_select_isolated_workspace"]) {
+      expect(tool(name).configure).toBe(true);
+      expect(tool(name).destructive).toBe(true);
+    }
+  });
+  it("rejects cross-company cancellation before mutation", async () => {
+    const api = vi.fn().mockResolvedValue({ companyId: randomUUID() });
+    await expect(tool("paperclip_cancel_run").run(principal, { companyId, runId, requestId }, api, config.origin)).rejects.toMatchObject({ status: 404 });
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+  it("uses the operator cancellation route with a stable request ID", async () => {
+    const api = vi.fn().mockResolvedValueOnce({ companyId }).mockResolvedValueOnce({ id: runId, status: "cancelled" });
+    await tool("paperclip_cancel_run").run(principal, { companyId, runId, requestId }, api, config.origin);
+    expect(api).toHaveBeenLastCalledWith(principal, "POST", "/heartbeat-runs/" + runId + "/cancel", { cancellationRequestId: requestId });
+  });
+  it("rejects agent budget mutation and arbitrary workspace mode", () => {
+    expect(tool("paperclip_update_agent").schema.safeParse({ companyId, agentId: randomUUID(), requestId, changes: { budgetMonthlyCents: 100 } }).success).toBe(false);
+    expect(tool("paperclip_select_isolated_workspace").schema.safeParse({ companyId, taskId: randomUUID(), requestId, projectWorkspaceId: randomUUID(), expectedBindingRevision: 1, mode: "shared" }).success).toBe(false);
+  });
+});
