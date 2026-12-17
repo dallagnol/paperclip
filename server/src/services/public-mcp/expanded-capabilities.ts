@@ -17,7 +17,7 @@ const taskChanges = updateIssueSchema.pick({ title: true, description: true, ass
   title: z.string().trim().min(1).max(240).optional(), description: z.string().max(524288).nullable().optional(),
   assigneeAgentId: z.uuid().nullable().optional(), blockedByIssueIds: z.array(z.uuid()).max(100).optional(),
 }).strict();
-const agentChanges = updateAgentSchema.pick({ name: true, role: true, title: true, icon: true, reportsTo: true, capabilities: true, desiredSkills: true, budgetMonthlyCents: true }).extend({
+const agentChanges = updateAgentSchema.pick({ name: true, role: true, title: true, icon: true, reportsTo: true, capabilities: true, desiredSkills: true, }).extend({
   adapterConfig: z.object({ model: z.string().trim().min(1).max(256).optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
   runtimeConfig: z.object({ aiConnection: aiRuntimeConnectionBindingSchema }).strict().optional(),
 }).strict();
@@ -55,6 +55,78 @@ const skillPath = (a: Record<string, unknown>) => `${skillBase(a)}/${pathId(a.sk
 const nonempty = <T extends z.ZodObject>(schema: T) => schema.refine(v => Object.keys(v).length > 0, "Supply at least one change");
 
 export const expandedMcpCapabilities: Capability[] = [
+  // Doug operational controls: fixed routes, no provider purchases or arbitrary dispatch.
+  ...(["summary", "by-agent", "by-agent-model", "by-project"] as const).map((kind): Capability => ({
+    name: "paperclip_cost_" + kind.replaceAll("-", "_"),
+    description: "Read recorded company costs and token usage (" + kind + "). No agent is started.",
+    schema: z.object({ ...company, period: z.enum(["month", "all"]).default("month") }).strict(),
+    run: async (p, a, api) => ({ usage: await api(p, "GET", `/companies/${pathId(a.companyId)}/costs/${kind}?period=${a.period}`) }),
+  })),
+  {
+    name: "paperclip_task_cost", description: "Read recorded cost and token usage for a task tree.",
+    schema: z.object(task).strict(),
+    run: async (p, a, api) => {
+      const issue = object(await api(p, "GET", `/issues/${pathId(a.taskId)}`));
+      if (issue.companyId !== a.companyId) throw new McpApiError(404);
+      return { usage: await api(p, "GET", `/issues/${pathId(a.taskId)}/cost-summary`) };
+    },
+  },
+  {
+    name: "paperclip_list_runs", description: "List bounded run telemetry without prompts, logs or credentials.",
+    schema: z.object({ ...company, agentId: z.uuid().optional(), limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).default(0) }).strict(),
+    run: async (p, a, api) => {
+      const q = new URLSearchParams({ summary: "true", limit: String(a.limit), offset: String(a.offset) });
+      if (a.agentId) q.set("agentId", String(a.agentId));
+      return { runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/heartbeat-runs?${q}`)).map(v => pick(v, ["id", "companyId", "agentId", "status", "createdAt", "startedAt", "finishedAt", "errorCode", "usageJson"])) };
+    },
+  },
+  {
+    name: "paperclip_cancel_run", configure: true, destructive: true,
+    description: "Cancel one run as the human operator. Does not retry or start another run.",
+    schema: z.object({ ...company, runId: z.uuid(), requestId }).strict(),
+    run: async (p, a, api) => {
+      const base = `/heartbeat-runs/${pathId(a.runId)}`;
+      const run = object(await api(p, "GET", base));
+      if (run.companyId !== a.companyId) throw new McpApiError(404);
+      return { run: pick(await api(p, "POST", base + "/cancel", { cancellationRequestId: a.requestId }), ["id", "agentId", "status", "finishedAt"]) };
+    },
+  },
+  {
+    name: "paperclip_pause_agent", configure: true, destructive: true,
+    description: "Pause an agent and cancel its active runs. Does not resume or wake agents.",
+    schema: z.object({ ...agent, requestId }).strict(),
+    run: async (p, a, api) => {
+      const base = `/agents/${pathId(a.agentId)}`;
+      const existing = object(await api(p, "GET", base + "/configuration"));
+      if (existing.companyId !== a.companyId) throw new McpApiError(404);
+      return { agent: pick(await api(p, "POST", base + "/pause"), ["id", "companyId", "status"]) };
+    },
+  },
+
+
+  ...(["workspace", "recovery-actions"] as const).map((kind): Capability => ({
+    name: kind === "workspace" ? "paperclip_get_task_workspace" : "paperclip_get_task_recovery",
+    description: "Inspect task " + kind + " without scheduling an agent.",
+    schema: z.object(task).strict(),
+    run: async (p, a, api) => {
+      const base = `/issues/${pathId(a.taskId)}`;
+      if (object(await api(p, "GET", base)).companyId !== a.companyId) throw new McpApiError(404);
+      const view = object(await api(p, "GET", base + "/" + kind));
+      return { view: pick(view, ["bindingRevision", "binding", "selection", "capabilities", "status", "actions", "recovery", "workspace", "pendingSelection"]) };
+    },
+  })),
+  {
+    name: "paperclip_select_isolated_workspace", configure: true, destructive: true,
+    description: "Request managed isolated workspace from an existing configured project source, at next normal admission. Does not start an agent or change sandbox permissions.",
+    schema: z.object({ ...task, requestId, projectWorkspaceId: z.uuid(), expectedBindingRevision: z.number().int().nonnegative() }).strict(),
+    run: async (p, a, api) => {
+      const base = `/issues/${pathId(a.taskId)}`;
+      if (object(await api(p, "GET", base)).companyId !== a.companyId) throw new McpApiError(404);
+      const view = await api(p, "PUT", base + "/workspace", { selection: { kind: "configured_source", projectWorkspaceId: a.projectWorkspaceId, mode: "managed_isolated" }, expectedBindingRevision: a.expectedBindingRevision, requestKey: a.requestId });
+      return { view: pick(view, ["bindingRevision", "binding", "selection", "status", "pendingSelection"]) };
+    },
+  },
+
   {
     name: "paperclip_update_task", write: true, destructive: true,
     description: "Edit a task's title, description, priority, project, parent, dependencies, assignment or status as the connected person. Assignment/status changes may schedule agents and spend configured budget. Review decisions must be made in Paperclip. Reuse requestId on retries.",
@@ -106,7 +178,7 @@ export const expandedMcpCapabilities: Capability[] = [
   },
   {
     name: "paperclip_update_agent", configure: true, destructive: true,
-    description: "Update an existing agent's identity, reporting line, selected skills, model, budget, or binding to an existing AI connection. Requires configuration consent. Does not change credentials, execution commands or permission policies. New settings affect future execution.",
+    description: "Update an existing agent's identity, reporting line, selected skills, model, or binding to an existing AI connection. Requires configuration consent. Does not change credentials, execution commands or permission policies. New settings affect future execution.",
     schema: z.object({ ...agent, requestId, changes: nonempty(agentChanges) }).strict(), run: async (p, a, api) => ({ agent: agentOutput(await api(p, "PATCH", `/agents/${pathId(a.agentId)}`, a.changes)) }),
   },
   {
