@@ -1655,6 +1655,18 @@ describe("Doug operational MCP controls", () => {
   const requestId = randomUUID();
   const principal = {} as Parameters<(typeof publicMcpCapabilities)[number]["run"]>[0];
   const tool = (name: string) => publicMcpCapabilities.find(c => c.name === name)!;
+  it("disables periodic heartbeat without discarding existing settings", async () => {
+    const agentId = randomUUID();
+    const revision = "a".repeat(64);
+    const api = vi.fn().mockResolvedValueOnce({ companyId, configurationRevision: revision, runtimeConfig: { heartbeat: { enabled: true, intervalSec: 600, wakeOnAssignment: true } } }).mockResolvedValueOnce({ id: agentId, runtimeConfig: { heartbeat: { enabled: false, intervalSec: 600 } } });
+    await tool("paperclip_disable_periodic_heartbeat").run(principal, { companyId, agentId, requestId, expectedConfigurationRevision: revision }, api, config.origin);
+    expect(api).toHaveBeenLastCalledWith(principal, "PATCH", "/agents/" + agentId, { expectedConfigurationRevision: revision, runtimeConfig: { heartbeat: { enabled: false, intervalSec: 600, wakeOnAssignment: true } } });
+  });
+  it("rejects stale heartbeat configuration before mutation", async () => {
+    const api = vi.fn().mockResolvedValue({ companyId, configurationRevision: "b".repeat(64) });
+    await expect(tool("paperclip_disable_periodic_heartbeat").run(principal, { companyId, agentId: randomUUID(), requestId, expectedConfigurationRevision: "a".repeat(64) }, api, config.origin)).rejects.toMatchObject({ status: 409 });
+    expect(api).toHaveBeenCalledTimes(1);
+  });
   it("requires configuration consent for stop and workspace mutations", () => {
     for (const name of ["paperclip_cancel_run", "paperclip_pause_agent", "paperclip_select_isolated_workspace"]) {
       expect(tool(name).configure).toBe(true);
