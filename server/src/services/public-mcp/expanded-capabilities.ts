@@ -70,6 +70,20 @@ export const expandedMcpCapabilities: Capability[] = [
     },
   },
   {
+    name: "paperclip_disable_periodic_heartbeat", configure: true, destructive: true,
+    description: "Disable periodic heartbeat only, preserving other runtime settings. Does not disable recovery or assignment wakes.",
+    schema: z.object({ ...agent, requestId, expectedConfigurationRevision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+    run: async (p, a, api) => {
+      const base = `/agents/${pathId(a.agentId)}`;
+      const v = object(await api(p, "GET", base + "/configuration"));
+      if (v.companyId !== a.companyId) throw new McpApiError(404);
+      if (v.configurationRevision !== a.expectedConfigurationRevision) throw new McpApiError(409);
+      const heartbeat = { ...object(object(v.runtimeConfig).heartbeat), enabled: false };
+      const updated = object(await api(p, "PATCH", base, { expectedConfigurationRevision: a.expectedConfigurationRevision, runtimeConfig: { heartbeat } }));
+      return { agent: pick(updated, ["id", "status"]), heartbeat: pick(object(updated.runtimeConfig).heartbeat, ["enabled", "intervalSec"]) };
+    },
+  },
+  {
     name: "paperclip_live_runs", description: "Read currently live company runs without starting agents.",
     schema: z.object({ ...company, limit: z.number().int().min(1).max(50).default(30) }).strict(),
     run: async (p, a, api) => ({ runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/live-runs?limit=${a.limit}`)).map(v => pick(v, ["id", "companyId", "agentId", "status", "startedAt", "livenessState", "invocationSource"])) }),
