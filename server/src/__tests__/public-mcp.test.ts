@@ -855,14 +855,14 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const id = (created.project as { id: string }).id;
       expect(await f.call("paperclip_update_project", { projectId: id, requestId: randomUUID(), changes: { name: "Updated project" } })).toHaveProperty("project.name", "Updated project");
       const [agent] = await db.insert(agents).values({ companyId: f.company.id, name: "Writer", adapterType: "codex_local", adapterConfig: { instructionsBundleMode: "managed", model: "gpt-5.4-mini", env: { SAFE_EXISTING: "retain" } }, runtimeConfig: { heartbeat: { enabled: false } } }).returning();
-      const edited = await f.call("paperclip_update_agent", { agentId: agent!.id, requestId: randomUUID(), changes: { title: "Editor", budgetMonthlyCents: 1200, adapterConfig: { model: "gpt-5.4" } } });
+      const edited = await f.call("paperclip_update_agent", { agentId: agent!.id, requestId: randomUUID(), changes: { title: "Editor", adapterConfig: { model: "gpt-5.4" } } });
       expect(edited, JSON.stringify(edited)).toHaveProperty("agent.title", "Editor");
       const stored = (await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]!;
       expect(stored.adapterConfig.env).toEqual({ SAFE_EXISTING: { type: "plain", value: "retain" } });
-      expect(stored.budgetMonthlyCents).toBe(1200);
+      expect(stored.budgetMonthlyCents).toBe(agent!.budgetMonthlyCents);
       const read = await f.call("paperclip_get_agent", { agentId: agent!.id });
       expect(JSON.stringify(read)).not.toContain("SAFE_EXISTING");
-      for (const changes of [{ permissions: {} }, { adapterConfig: { command: "evil" } }, { runtimeConfig: { debug: { providerTrace: "raw" } } }]) {
+      for (const changes of [{ budgetMonthlyCents: 1200 }, { permissions: {} }, { adapterConfig: { command: "evil" } }, { runtimeConfig: { debug: { providerTrace: "raw" } } }]) {
         await expect(f.call("paperclip_update_agent", { agentId: agent!.id, requestId: randomUUID(), changes })).rejects.toThrow();
       }
     } finally { await f.cleanup(); }
