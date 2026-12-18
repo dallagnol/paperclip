@@ -55,6 +55,26 @@ const skillPath = (a: Record<string, unknown>) => `${skillBase(a)}/${pathId(a.sk
 const nonempty = <T extends z.ZodObject>(schema: T) => schema.refine(v => Object.keys(v).length > 0, "Supply at least one change");
 
 export const expandedMcpCapabilities: Capability[] = [
+  {
+    name: "paperclip_budget_overview", description: "Read budget status without changing limits.",
+    schema: z.object(company).strict(),
+    run: async (p, a, api) => ({ budgets: await api(p, "GET", `/companies/${pathId(a.companyId)}/budgets/overview`) }),
+  },
+  {
+    name: "paperclip_agent_operational_config", description: "Read agent heartbeat settings and workspace path without environment variables or credentials.",
+    schema: z.object(agent).strict(),
+    run: async (p, a, api) => {
+      const v = object(await api(p, "GET", `/agents/${pathId(a.agentId)}/configuration`));
+      if (v.companyId !== a.companyId) throw new McpApiError(404);
+      return { agent: pick(v, ["id", "status", "name", "configurationRevision"]), heartbeat: pick(object(v.runtimeConfig).heartbeat, ["enabled", "intervalSec", "wakeOnAssignment", "wakeOnDemand", "maxConcurrentRuns"]), workspace: pick(v.adapterConfig, ["cwd"]) };
+    },
+  },
+  {
+    name: "paperclip_live_runs", description: "Read currently live company runs without starting agents.",
+    schema: z.object({ ...company, limit: z.number().int().min(1).max(50).default(30) }).strict(),
+    run: async (p, a, api) => ({ runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/live-runs?limit=${a.limit}`)).map(v => pick(v, ["id", "companyId", "agentId", "status", "startedAt", "livenessState", "invocationSource"])) }),
+  },
+
   // Doug operational controls: fixed routes, no provider purchases or arbitrary dispatch.
   ...(["summary", "by-agent", "by-agent-model", "by-project"] as const).map((kind): Capability => ({
     name: "paperclip_cost_" + kind.replaceAll("-", "_"),
@@ -73,11 +93,11 @@ export const expandedMcpCapabilities: Capability[] = [
   },
   {
     name: "paperclip_list_runs", description: "List bounded run telemetry without prompts, logs or credentials.",
-    schema: z.object({ ...company, agentId: z.uuid().optional(), limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).default(0) }).strict(),
+    schema: z.object({ ...company, agentId: z.uuid().optional(), limit: z.number().int().min(1).max(100).default(30), }).strict(),
     run: async (p, a, api) => {
-      const q = new URLSearchParams({ summary: "true", limit: String(a.limit), offset: String(a.offset) });
+      const q = new URLSearchParams({ summary: "true", limit: String(a.limit) });
       if (a.agentId) q.set("agentId", String(a.agentId));
-      return { runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/heartbeat-runs?${q}`)).map(v => pick(v, ["id", "companyId", "agentId", "status", "createdAt", "startedAt", "finishedAt", "errorCode", "usageJson"])) };
+      return { runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/heartbeat-runs?${q}`)).map(v => pick(v, ["id", "companyId", "agentId", "status", "createdAt", "startedAt", "finishedAt", "errorCode"])) };
     },
   },
   {
@@ -112,7 +132,7 @@ export const expandedMcpCapabilities: Capability[] = [
       const base = `/issues/${pathId(a.taskId)}`;
       if (object(await api(p, "GET", base)).companyId !== a.companyId) throw new McpApiError(404);
       const view = object(await api(p, "GET", base + "/" + kind));
-      return { view: pick(view, ["bindingRevision", "binding", "selection", "capabilities", "status", "actions", "recovery", "workspace", "pendingSelection"]) };
+      return { view: pick(view, ["bindingRevision", "selection", "capabilities", "status", "actions", "active", "workspace", "pendingSelection"]) };
     },
   })),
   {
@@ -123,7 +143,7 @@ export const expandedMcpCapabilities: Capability[] = [
       const base = `/issues/${pathId(a.taskId)}`;
       if (object(await api(p, "GET", base)).companyId !== a.companyId) throw new McpApiError(404);
       const view = await api(p, "PUT", base + "/workspace", { selection: { kind: "configured_source", projectWorkspaceId: a.projectWorkspaceId, mode: "managed_isolated" }, expectedBindingRevision: a.expectedBindingRevision, requestKey: a.requestId });
-      return { view: pick(view, ["bindingRevision", "binding", "selection", "status", "pendingSelection"]) };
+      return { view: pick(view, ["kind", "applies", "bindingRevision"]) };
     },
   },
 
